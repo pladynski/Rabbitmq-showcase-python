@@ -1,0 +1,9 @@
+{
+  "name": "RabbitmqPlugin",
+  "host": "rabbitmq",
+  "port": 5672,
+  "queue": "notify_user",
+  "user": "guest",
+  "password": "guest",
+  "vhost": "/"
+}

@@ -1,0 +1,9 @@
+{
+  "name": "RabbitmqPlugin",
+  "host": "rabbitmq",
+  "port": 5672,
+  "queue": "changebalance_orders",
+  "user": "guest",
+  "password": "guest",
+  "vhost": "/"
+}

@@ -1,6 +1,6 @@
 """Graftcode contract of service2, hosted by Graftcode Gateway (gg) in its own process.
 
-Replaces the RabbitMQ "changebalance_orders" queue consumer as the transport; the
+Its RabbitMQ plugin consumes the original "changebalance_orders" queue instead of the aio-pika consumer; the
 business logic is the unchanged ../logic.py change_balance handler.
 """
 import asyncio as _asyncio

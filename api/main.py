@@ -32,8 +32,18 @@ Microservice boilerplate 🚀
 """
 
 settings = Settings()
-NotifyGraftConfig.host = settings.first_service_graft_host
-BalanceGraftConfig.host = settings.second_service_graft_host
+
+
+# Graftcode: graft calls travel over RabbitMQ (Graftcode RabbitMQ plugin, request/reply) through the original queues
+def rabbitmq_plugin(queue_name: str) -> dict:
+    return {"name": "RabbitmqPlugin", "host": "rabbitmq", "port": 5672, "queue": queue_name,
+            "user": "guest", "password": "guest", "vhost": "/"}
+
+
+NotifyGraftConfig.set_config(json.dumps({"configurations": {"graft_pypi_notify_service": {
+    "plugin": rabbitmq_plugin(settings.queue_name_to_first_service)}}}))
+BalanceGraftConfig.set_config(json.dumps({"configurations": {"graft_pypi_balance_service": {
+    "plugin": rabbitmq_plugin(settings.queue_name_to_second_service)}}}))
 app = FastAPI(description=description)
 
 

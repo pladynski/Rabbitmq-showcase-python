@@ -34,89 +34,95 @@ Next, go to `localhost:8000/docs` and send requests to any of the routes. Observ
 
 ## Graftcode version
 
-This fork shows the same boilerplate with the **api → service1 / service2 RabbitMQ hops replaced by [Graftcode](https://www.graftcode.com)**.
-The topology is unchanged: `api` (FastAPI, port 8000), `service1` and `service2` are still three separate Python processes.
-`service1` and `service2` are each hosted by **Graftcode Gateway (`gg`)** on their own port (8101 and 8102).
-`api` calls them through **grafts**: the PyPI packages `graft-pypi-notify-service` and `graft-pypi-balance-service`, which `gg` generated from each service's public method.
-The caller has no broker connection, exchange, queue bind or publish. Each endpoint makes one typed method call to the remote service.
+This fork keeps **RabbitMQ and the architecture of the original** and shows how the same api → service1 / service2 hops look with [Graftcode](https://www.graftcode.com): `api` calls the services through typed **grafts**, and Graftcode's official [RabbitMQ plugin](https://github.com/grft-dev/graftcode-extensions/tree/main/communication-plugins/rabbitmq) carries each call over the broker through the original queues `notify_user` and `changebalance_orders`.
+
+- **service1 / service2:** instead of the hand-written pika / aio-pika consumers, Graftcode Gateway (`gg`) hosts each service's public method and its RabbitMQ plugin **consumes the service's original queue**. For each request it runs the **unchanged** `logic.py` handler and publishes the result to the caller's reply queue (AMQP `reply-to` + `correlation-id`).
+- **api:** instead of `publish_to_rabbitmq(...)` / `a_publish_to_rabbitmq(...)`, each route calls the generated graft (`graft-pypi-notify-service`, `graft-pypi-balance-service`). Each graft's RabbitMQ plugin publishes the call to the queue named in `config.py` and waits for the reply on its own exclusive reply queue (`amq.gen-…`).
+
+Still there: RabbitMQ (`docker-compose.message-broker.yml`, host `rabbitmq`), the queue names from `api/config.py`, three separate Python processes, and the original consumers (`service*/main.py` + `broker.py` still run them).
+
+### How the RabbitMQ plugin is configured
+
+Gateway (`service1/graft-plugin.json`; `service2/graft-plugin.json` is the same with `"queue": "changebalance_orders"`), used by `run-graft-server.sh` → `gg --runtime python --modules ./graft/ --config ./graft-plugin.json`:
+
+```json
+{ "name": "RabbitmqPlugin", "host": "rabbitmq", "port": 5672, "queue": "notify_user",
+  "user": "guest", "password": "guest", "vhost": "/" }
+```
+
+Caller (`api/main.py`), queue names from the existing `Settings`:
+
+```python
+def rabbitmq_plugin(queue_name: str) -> dict:
+    return {"name": "RabbitmqPlugin", "host": "rabbitmq", "port": 5672, "queue": queue_name,
+            "user": "guest", "password": "guest", "vhost": "/"}
+
+NotifyGraftConfig.set_config(json.dumps({"configurations": {"graft_pypi_notify_service": {
+    "plugin": rabbitmq_plugin(settings.queue_name_to_first_service)}}}))
+```
+
+Notes: on Linux the name is `RabbitmqPlugin` (gg adds `lib`…`.so`). `gg` loads `libRabbitmqPlugin.so` from the folder of the config file; the api process loads it with `dlopen`, so start it with `LD_LIBRARY_PATH` pointing at it. The plugin needs the queues to exist (they are declared by the original services or `api/broker.py`, or create them once in the management UI).
 
 ### What changed
 
 | Side | File | Change |
 | --- | --- | --- |
-| Producer (`service1`) | `service1/graft/notify_graft.py` (new) | Public `NotifyService.notify_user(payload_json: str) -> bool`. It passes the same JSON body that used to be published to the `notify_user` queue to the **unchanged** `logic.notify_user` handler. |
-| Producer (`service2`) | `service2/graft/balance_graft.py` (new) | Public `BalanceService.change_balance(payload_json: str) -> bool`. It runs the **unchanged** async `logic.change_balance` handler on the same JSON body. No broker message needs acking, so `message.process()` is a no-op context. |
-| Producers | `service*/graft/pyproject.toml`, `service*/run-graft-server.sh` (new) | Module definitions for `gg`. Each script runs `gg --runtime python --modules ./graft/` (service1: `--port 8101`; service2: `--port 8102`). |
-| Consumer (`api`) | `api/main.py` | `publish_to_rabbitmq(...)` / `await a_publish_to_rabbitmq(...)` replaced by `NotifyService.notify_user(json.dumps(data))` / `await run_in_threadpool(BalanceService.change_balance, json.dumps(data))`. The routes, payloads and responses are the same. |
-| Consumer | `api/config.py` | `first_service_graft_host` / `second_service_graft_host` (`ws://localhost:8101/ws`, `ws://localhost:8102/ws`). They can be overridden through env vars (`FIRST_SERVICE_GRAFT_HOST`, ...), like the other `pydantic-settings` values. |
-| Repo | `.gitignore` | Ignores the `gg` runtime cache `.graftcode/`. |
+| Producer (`service1`) | `service1/graft/notify_graft.py` (new) | Public `NotifyService.notify_user(payload_json: str) -> bool`, passing the same JSON body to the **unchanged** `logic.notify_user`. |
+| Producer (`service2`) | `service2/graft/balance_graft.py` (new) | Public `BalanceService.change_balance(payload_json: str) -> bool`, running the **unchanged** async `logic.change_balance`. |
+| Producers | `service*/graft-plugin.json`, `service*/graft/pyproject.toml`, `service*/run-graft-server.sh` (new) | Plugin config, module definition and start script for `gg`. |
+| Consumer (`api`) | `api/main.py` | `publish_to_rabbitmq(...)` / `await a_publish_to_rabbitmq(...)` replaced by `NotifyService.notify_user(json.dumps(data))` / `await run_in_threadpool(BalanceService.change_balance, json.dumps(data))`, plus the plugin config. Routes, payloads and responses are the same. |
+| Repo | `.gitignore` | Graftcode runtime files and the plugin binary. |
 
-Not changed: `service1/logic.py`, `service2/logic.py`, `service*/main.py` + `service*/broker.py` (the original RabbitMQ consumers still work, see smoke test part D), `api/broker.py` (no longer imported by `api`), Dockerfiles and docker-compose files.
-
-**Behavioural differences:**
-- With RabbitMQ, the API returns as soon as the message is published, even if the service is down, and the message waits in the queue. With the graft, the API returns after the remote call has finished. If the service node is down, the call fails and the endpoint returns HTTP 500. Nothing is buffered. If you need that kind of durability, keep the broker for that flow.
-- Upstream `service1` uses `basic_consume` without acking, so its messages stay unacknowledged and are redelivered every time it reconnects (we measured `notify_user 1 1` after one request). With the graft, each call runs the handler exactly once.
+Not changed: `api/config.py`, `api/broker.py`, `service*/logic.py`, `service*/main.py`, `service*/broker.py`, Dockerfiles, docker-compose files, `Makefile`.
 
 ### Measured diff (vs upstream `3ecf3f7`, `git diff --numstat`)
 
 | Scope | Files | Added | Removed |
 | --- | --- | --- | --- |
-| Code only (`.py`) | 4 | 55 | 13 |
-| Consumer `api/main.py` (RabbitMQ publish calls → graft calls) | 1 | 10 | 13 |
-| Consumer `api/config.py` (graft hosts) | 1 | 4 | 0 |
+| Consumer `api/main.py` (publish calls → graft calls + plugin config) | 1 | 20 | 13 |
 | Producers: new `notify_graft.py` + `balance_graft.py` | 2 | 41 | 0 |
-| `pyproject.toml` x2 + `run-graft-server.sh` x2 + `.gitignore` | 5 | 29 | 1 |
-| Everything except this README section | 9 | 84 | 14 |
-| Everything, incl. `.gitignore` and this README section | 10 | 173 | 14 |
+| Code only (`.py`) | 3 | 61 | 13 |
+| `graft-plugin.json` x2 | 2 | 18 | 0 |
+| `pyproject.toml` x2 + `run-graft-server.sh` x2 + `.gitignore` | 5 | 32 | 1 |
+| Everything except this README section | 10 | 111 | 14 |
+| Everything, incl. this README section | 11 | 206 | 14 |
 
-In `api/main.py`, each 6-line `publish_to_rabbitmq(queue_name=..., exchanger=..., routing_key=..., data=...)` block is now a single call. The added lines are imports and the two `GraftConfig.host` assignments.
-
-### How to run it locally (tested with gg 1.5.1, CPython 3.12.16, FastAPI 0.165, uvicorn 0.54)
+### How to run it locally (tested with gg 1.5.1, RabbitMQ plugin from graftcode-extensions v1.2.0, RabbitMQ 4.0.5, CPython 3.12.16)
 
 ```bash
-pip install fastapi uvicorn pydantic-settings pika aio-pika   # aio-pika/pika: needed by the services' logic.py imports
+pip install fastapi uvicorn pydantic-settings pika aio-pika
+# RabbitMQ reachable as "rabbitmq" (docker-compose.message-broker.yml, or 127.0.0.1 rabbitmq in /etc/hosts)
+# RabbitMQ plugin binary (Linux x86_64): https://github.com/grft-dev/graftcode-extensions/releases
+curl -fsSL https://github.com/grft-dev/graftcode-extensions/releases/download/v1.2.0/rabbitmq-linux-x86_64.tar.gz | tar -xz
+for d in service1 service2 api; do cp libRabbitmqPlugin.so $d/; done
 
-# gg: curl -fsSL grft.dev/get/gg | sh
-# 1) service1 and service2, each hosted by Graftcode Gateway in its own process
-./service1/run-graft-server.sh      # ws://localhost:8101/ws
-./service2/run-graft-server.sh      # ws://localhost:8102/ws
-#    If gg cannot find libpython, set HYPERTUBE_PYTHON_RUNTIME_PATH=/path/to/libpython3.12.so
-#    and PYTHONPATH=<your site-packages>.
+# 1) service1 and service2, each hosted by Graftcode Gateway and consuming its queue through the plugin
+./service1/run-graft-server.sh
+./service2/run-graft-server.sh
+#    If gg cannot find libpython, set HYPERTUBE_PYTHON_RUNTIME_PATH=/path/to/libpython3.12.so and PYTHONPATH=<site-packages>.
 
-# 2) Install the generated grafts. Copy the exact commands each gg prints
-#    (also at http://localhost:8101/pypi and http://localhost:8102/pypi), e.g.
-#    pip install --extra-index-url https://grft.dev/simple/<GUID>__free graft-pypi-notify-service==1.0.0
-#    pip install --extra-index-url https://grft.dev/simple/<GUID>__free graft-pypi-balance-service==1.0.0
-#    (Without --projectKey the <GUID> changes on every gg restart. An installed graft keeps working
-#    across restarts as long as the public methods stay the same.)
+# 2) Install the generated grafts with the pip commands each gg prints (also at http://localhost:8101/pypi and :8102/pypi)
 
-# 3) api (third process, port 8000) calls the services through the grafts
-cd api && python main.py
-
-curl -H 'Content-Type: application/json' -d '{"id":50,"user_id":12}' localhost:8000/api/user/subscribe
-# -> {"detail":"User subscribed."}; the service1 gg process logs: [*] - User with id 12 just notified. And subscribed
-curl -H 'Content-Type: application/json' -d '{"id":50,"user_id":12}' localhost:8000/api/order/checkout
-# -> {"detail":"Order created."}; the service2 gg process logs: [*] - User's balance with id 12 changed. Order checkouted
+# 3) api (third process, port 8000)
+cd api && LD_LIBRARY_PATH=$PWD python main.py
+curl -H 'Content-Type: application/json' -d '{"id":50,"user_id":12,"title":"Hello world","category_id":4,"price":"5000"}' localhost:8000/api/user/subscribe
 ```
 
-The Docker/compose files were not changed or tested for the Graftcode path. They still describe the original RabbitMQ setup.
-
-### Smoke test (run on 2026-11-24, 10:17:59–10:18:40 CET)
+### Smoke test (run on 2026-11-28, 23:05:51–23:06:39 Atlantic/Canary time, RabbitMQ 4.0.5)
 
 | Run | Processes | Result |
 | --- | --- | --- |
-| A. Upstream (RabbitMQ, pika + aio-pika) | RabbitMQ pid 23543 on :5672, api pids 28808/28815 on :8000 (uvicorn reloader + worker), service1 pid 28789, service2 pid 28792 | subscribe `{"user_id":12,...}` → `{"detail":"User subscribed."}` 200, checkout → `{"detail":"Order created."}` 200. service1: `[*] - User with id 12 just notified. And subscribed`, service2: `[*] - User's balance with id 12 changed. Order checkouted`. Afterwards `notify_user` had 1 unacked message. |
-| B. This fork (Graftcode) | service1 = `gg` pid 28983 on :8101, service2 = `gg` pid 28985 on :8102, api pids 29107/29122 on :8000 | The same two requests plus a second payload (`user_id` 77) → same responses (200). gg pid 28983 logged `User with id 12 ... subscribed` and `User with id 77 ... subscribed`. gg pid 28985 logged `User's balance with id 12 changed` and `... id 77 changed`. TCP connections to :8101 and :8102 came from api worker pid 29122. 0 AMQP connections. |
-| C. This fork, a service stopped | service1 gg killed (pid 28983 gone) | subscribe → HTTP 500, api log `WebSocketException: WebSocket connection to ws://localhost:8101/ws failed: [Errno 111] Connection refused`. Checkout (service2 still up) → 200. After service2 gg was killed, checkout → HTTP 500. |
-| D. Fork `service*/main.py` + upstream api over RabbitMQ | fork service1/service2 consumers, upstream api | subscribe/checkout `user_id` 77 → 200. Fork service1 and service2 logged the original messages, so the original queue path still works. |
+| A. Upstream `3ecf3f7` | api pids 156439/156450 (uvicorn reload), service1 pid 156415, service2 pid 156419 | subscribe → 200 `User subscribed.`, checkout → 200 `Order created.`; logs `[*] - User with id 12 just notified. And subscribed`, `[*] - User's balance with id 12 changed. Order checkouted`. |
+| B. This fork | **service1 = gg pid 156668**, **service2 = gg pid 156780**, **api pids 156904/156916** | Same responses and the **same two log lines** (now from the gg processes). `rabbitmqctl list_connections`: 1 AMQP connection from each gg, 2 from the api worker (one per graft plugin). `list_consumers`: gg consumes `notify_user` and `changebalance_orders`; the api consumes its two reply queues. Each gg logged 1 response published to its reply queue. The api opened **no** connection to gg's own ports :8101/:8102. |
+| C. service1 stopped | gg pid 156668 killed, restarted as pid 157514 | A subscribe sent while service1 was down sat in `notify_user` (**1 message, 0 consumers**); after the restart it was processed, the handler logged the line, and the request returned 200. |
+
+**Behavioural differences:** the call is request/reply, so the api route returns after the service has handled the message (upstream returns right after publishing). If no reply arrives within `rpcTimeoutMs` (default 30 s) the call fails and the route returns 500. Upstream `service1` never acks its messages; the plugin acks each request after handling it.
 
 ### Links
 
 - Graftcode: https://www.graftcode.com
-- Messaging, queues and events vs. Graftcode: https://www.graftcode.com/compare/queues
+- Graftcode RabbitMQ plugin: https://github.com/grft-dev/graftcode-extensions/tree/main/communication-plugins/rabbitmq
+- Plugin server config in Graftcode Gateway: https://github.com/grft-dev/graftcode-gateway#plugin-server-config
 - Docs: https://docs.graftcode.com
-- Expose a Python backend: https://github.com/grft-dev/graftcode-quick-start-guide/blob/main/2-expose-backend/python.md
-- Connect Python microservices: https://github.com/grft-dev/graftcode-quick-start-guide/blob/main/3-connect-microservices/python.md
-- AI-assistant rules used for this conversion: https://github.com/grft-dev/graftcode
 
 Graftcode is free to use without an account. Only the Enterprise edition is paid.

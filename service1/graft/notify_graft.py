@@ -1,6 +1,6 @@
 """Graftcode contract of service1, hosted by Graftcode Gateway (gg) in its own process.
 
-Replaces the RabbitMQ "notify_user" queue consumer as the transport; the business
+Its RabbitMQ plugin consumes the original "notify_user" queue instead of the pika consumer; the business
 logic is the unchanged ../logic.py notify_user handler.
 """
 import os as _os
